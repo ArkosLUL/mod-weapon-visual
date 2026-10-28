@@ -230,6 +230,10 @@ public:
     // if Player has item in bag and re-equip it lets check for enchant
     void OnPlayerEquip(Player* player, Item* /*item*/, uint8 /*bag*/, uint8 /*slot*/, bool /*update*/) override
     {
+        // Loading equips every slot, one DB query each. OnPlayerLogin applies them all once afterwards.
+        if (player->GetSession()->PlayerLoading())
+            return;
+
         GetVisual(player);
     }
 
