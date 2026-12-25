@@ -11,8 +11,34 @@
 #include "ScriptedGossip.h"
 #include "Config.h"
 #include "Chat.h"
+#include <mutex>
+#include <shared_mutex>
+#include <unordered_map>
 
 using namespace std;
+
+namespace
+{
+    std::shared_mutex itemVisualsMutex;
+    std::unordered_map<uint32, uint32> itemVisuals;
+
+    void LoadItemVisuals()
+    {
+        QueryResult result = CharacterDatabase.Query("SELECT `item_guid`, `enchant_visual_id` FROM `mod_weapon_visual_effect`");
+
+        std::unique_lock<std::shared_mutex> lock(itemVisualsMutex);
+        itemVisuals.clear();
+
+        if (!result)
+            return;
+
+        do
+        {
+            Field* fields = result->Fetch();
+            itemVisuals[fields[0].Get<uint32>()] = fields[1].Get<uint32>();
+        } while (result->NextRow());
+    }
+}
 
 enum VisualWeaponsGossip
 {
@@ -117,6 +143,12 @@ public:
             return;
 
         player->SetUInt16Value(PLAYER_VISIBLE_ITEM_1_ENCHANTMENT + (item->GetSlot() * 2), 0, visual_id);
+
+        {
+            std::unique_lock<std::shared_mutex> lock(itemVisualsMutex);
+            itemVisuals[item->GetGUID().GetCounter()] = visual_id;
+        }
+
         CharacterDatabase.Execute("REPLACE into `mod_weapon_visual_effect` (`item_guid`, `enchant_visual_id`) VALUES ('{}', '{}')", item->GetGUID().GetCounter(), visual_id);
     }
 
@@ -199,38 +231,23 @@ public:
         if (!player)
             return;
 
-        Item* pItem;
+        std::shared_lock<std::shared_mutex> lock(itemVisualsMutex);
 
-        // We need to query the DB to get item
-        QueryResult result = CharacterDatabase.Query("SELECT item_guid, enchant_visual_id FROM `mod_weapon_visual_effect` WHERE item_guid IN(SELECT guid FROM item_instance WHERE owner_guid = '{}')", player->GetGUID().GetCounter());
-
-        if (!result)
-            return;
-
-        // Now we have query the DB we need to get the fields.
-        do
+        for (uint8 slot = EQUIPMENT_SLOT_MAINHAND; slot <= EQUIPMENT_SLOT_OFFHAND; ++slot)
         {
-            Field* fields = result->Fetch();
-            uint32 item_guid = fields[0].Get<uint32>();
-            uint32 visual = fields[1].Get<uint32>();
+            Item* item = player->GetItemByPos(INVENTORY_SLOT_BAG_0, slot);
+            if (!item)
+                continue;
 
-            // Lets loop to check item by pos
-            for (int i = EQUIPMENT_SLOT_MAINHAND; i <= EQUIPMENT_SLOT_OFFHAND; ++i)
-            {
-                pItem = player->GetItemByPos(255, i);
-
-                if (pItem && pItem->GetGUID().GetCounter() == item_guid)
-                {
-                    player->SetUInt16Value(PLAYER_VISIBLE_ITEM_1_ENCHANTMENT + (pItem->GetSlot() * 2), 0, visual);
-                }
-            }
-        } while (result->NextRow());
+            auto const itr = itemVisuals.find(item->GetGUID().GetCounter());
+            if (itr != itemVisuals.end())
+                player->SetUInt16Value(PLAYER_VISIBLE_ITEM_1_ENCHANTMENT + (slot * 2), 0, itr->second);
+        }
     }
 
     // if Player has item in bag and re-equip it lets check for enchant
     void OnPlayerEquip(Player* player, Item* /*item*/, uint8 /*bag*/, uint8 /*slot*/, bool /*update*/) override
     {
-        // Loading equips every slot, one DB query each. OnPlayerLogin applies them all once afterwards.
         if (player->GetSession()->PlayerLoading())
             return;
 
@@ -255,6 +272,7 @@ public:
     {
         // Delete unused rows from DB table
         CharacterDatabase.DirectExecute("DELETE FROM `mod_weapon_visual_effect` WHERE NOT EXISTS(SELECT 1 FROM item_instance WHERE `mod_weapon_visual_effect`.item_guid = item_instance.guid)");
+        LoadItemVisuals();
     }
 
 };
